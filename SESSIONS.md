@@ -16229,3 +16229,93 @@ build).
 **Next:** Nothing follow-on required. If Docker data still grows, the next
 lever is the sparse `Docker.raw` file, which only shrinks via a manual
 Docker Desktop disk-image step — deliberately not automated here.
+
+---
+
+## 2026-11-28 — Refuse the destructive demo rebuild when the target holds visitor data
+
+**Did:** Added `src/huntloop/demo_data_guard.py` and wired it into
+`scripts/build_demo_dataset.py`'s `main()`, immediately before the only
+destructive call. `scripts/deploy_demo_data.py` always runs the builder
+with `--force`, and `--force` runs `_force_clear_target()`'s `DELETE
+FROM` over 13 target tables, so the documented "just rerun
+`deploy_demo_data.py`" refresh would have silently destroyed data that
+only exists on the live Neon demo and re-assigned every company id.
+
+**Why now:** the read-only investigation on 2026-11-26 found Neon
+holding 2 `resume_deep_dives` rows and 12 `feedback` rows created by
+real visitors. `resume_deep_dives` is deleted outright by the force
+path *and* carries `ON DELETE CASCADE` to both `job_postings` and
+`resume_versions`, so clearing postings would destroy visitor
+Deep-Dives even with the table removed from the delete list.
+
+**Classification (the full schema, not just the delete list).** Owned
+and blocking: `resume_deep_dives`, `feedback`, `job_applications`, and
+`resume_versions` counted excluding the single fictional demo resume
+the builder writes itself (`file_path IS DISTINCT FROM
+'demo/jordan_alvarez_fictional_resume.txt'` — the path is now a shared
+constant so the rule cannot drift from what the builder inserts).
+`feedback` blocks although the force path leaves it alone: it is
+visitor-authored and its presence proves the target is a live public
+demo rather than a dev mirror. Classified live/derived but deliberately
+**non-blocking**: `tavily_usage`, `modal_usage`, `resend_usage`,
+`knock_usage`, `budget_alert_state` (project-written counters, no
+visitor content, neither deleted nor cascaded into — blocking on them
+would make the override the normal path and the guard noise), and
+`resume_skill_matches` / `job_skills` (cascade-reachable but
+machine-derived). Everything else in the 13-table delete list is
+rebuildable from the source.
+
+**Cascade chains enumerated** from `db_models.py` and confirmed against
+the migrations: `job_postings → resume_deep_dives`, `resume_versions →
+resume_deep_dives`, `companies → job_postings → resume_deep_dives`,
+`job_postings → job_applications`, `companies → job_postings →
+job_applications` (all CASCADE, all into owned tables); the same shape
+into `resume_skill_matches`, `job_skills`, `job_locations`,
+`job_metadata` (CASCADE, derived); `companies → company_research` and
+`resume_versions → resume_ats_reports` (NO ACTION — these *refuse* the
+delete, which is what makes the clear order load-bearing); and
+`job_sources → job_postings.source_id` (SET NULL, moot since postings
+are cleared anyway). All of it is written down in the module's
+`CASCADE_CHAINS`, and a structural test fails if a cascade into an
+owned table is ever added without that table being counted.
+
+**Decided:** the guard lives in the package, on the destructive path,
+not in the wrapper — `deploy_demo_data.py` reaches the delete only
+through the builder's `main()`, so passing `--force` cannot get around
+it. The check is read-only `SELECT count(*)` only, each in its own
+SAVEPOINT (a failed statement poisons the surrounding transaction and
+the remaining counts still have to be attempted). It **fails closed**:
+a missing table counts as empty, every other failure is a refusal.
+Messages carry table names and integers; the queries never select the
+columns holding text, so there is nothing to leak. One override,
+`--i-understand-this-deletes-visitor-data`, accepted by both scripts
+(the wrapper only forwards it) and printing the counts it will destroy
+first. A target with no owned data takes exactly the old path.
+
+**Verified:** 744 passed (718 before, +26 new) with the email, Knock,
+Tavily, Groq, Gemini, Mistral, Cerebras, Modal and
+`TARGET_DATABASE_URL` variables stripped from the child environment.
+New tests cover: refusal on a Deep-Dive row, on a feedback row, on a
+real resume version but *not* on the fictional one, and on a cascade
+chain reaching an owned table; a clean target and a wholly empty target
+both allowed, with the ordinary clear still working afterwards; a
+missing table treated as empty; failing closed on three different error
+shapes; the override proceeding while logging counts and no content;
+the builder's `main()` guarding before clearing; the builder's delete
+list matching the guard's copy; `deploy_demo_data.py` having no delete
+path of its own and never inventing the override; and a static AST
+check (per script, excluding comments and docstrings) that destructive
+SQL appears in no function but `_force_clear_target` — plus a test that
+the static check really fails on a synthetic bad edit. No script was
+run, Neon was never contacted, and nothing was written anywhere.
+
+**Rollback:** revert the single commit. Behaviour returns to the
+previous unguarded `--force`; there is no data step, because this
+change writes nothing and deletes nothing.
+
+**Next:** the incremental, never-deleting upsert sync (new postings and
+companies inserted, `company_research` upserted, per-company cap
+respected, no `DELETE` anywhere) is the real replacement for the
+destructive refresh. Until it exists, the demo snapshot stays as-is and
+is honestly dated in the UI banner.

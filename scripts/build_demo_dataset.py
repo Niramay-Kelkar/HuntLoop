@@ -123,6 +123,12 @@ from huntloop.db_models import (  # noqa: E402
     SponsorFiscalYearAggregate,
     SponsorOverallAggregate,
 )
+from huntloop.demo_data_guard import (  # noqa: E402
+    DEMO_FICTIONAL_RESUME_PATH,
+    OVERRIDE_DEST,
+    OVERRIDE_FLAG,
+    refuse_if_target_has_owned_data,
+)
 from huntloop.logging_config import setup_logging  # noqa: E402
 from huntloop.text_cleaning import clean_text  # noqa: E402
 
@@ -461,7 +467,7 @@ def _write_fictional_resume(target_session) -> None:
     embedding = embed_text(FICTIONAL_RESUME_TEXT)
     resume = ResumeVersion(
         version_number=1,
-        file_path="demo/jordan_alvarez_fictional_resume.txt",
+        file_path=DEMO_FICTIONAL_RESUME_PATH,
         extracted_text=FICTIONAL_RESUME_TEXT,
         is_active=True,
         embedding=embedding,
@@ -564,6 +570,17 @@ def _force_clear_target(target_session) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--force", action="store_true", help="Clear existing target tables first.")
+    parser.add_argument(
+        OVERRIDE_FLAG,
+        dest=OVERRIDE_DEST,
+        action="store_true",
+        help=(
+            "Clear the target even though it holds visitor-owned data that cannot be "
+            "rebuilt from the source (Deep-Dives, feedback, real resumes, applications). "
+            "The counts that will be destroyed are printed first. Almost never correct - "
+            "see docs/DEPLOY_DEMO.md."
+        ),
+    )
     args = parser.parse_args()
 
     source_url = os.environ.get("SOURCE_DATABASE_URL")
@@ -591,6 +608,15 @@ def main() -> None:
             )
             return
         if args.force:
+            # The guard, before any DELETE. It counts visitor-owned rows
+            # on the target read-only and raises SystemExit (deleting
+            # nothing) if it finds any, or if the count itself cannot be
+            # completed. deploy_demo_data.py reaches the destructive path
+            # only through this main(), so it cannot get past this by
+            # passing --force. See huntloop.demo_data_guard.
+            refuse_if_target_has_owned_data(
+                target_session, override=getattr(args, OVERRIDE_DEST, False)
+            )
             _force_clear_target(target_session)
 
         selected = _select_sample_postings(source_session)
