@@ -2153,6 +2153,34 @@ conventions" and SESSIONS.md for the real current state).
   smaller — 389 companies — before the 2026-10-05 "expand the public demo
   dataset" step grew company coverage to near-parity; don't describe
   today's company count as 389 or as curated.)
+  **The documented "just rerun `deploy_demo_data.py`" refresh is
+  DESTRUCTIVE and is now guarded, as of 2026-11-28 (see SESSIONS.md and
+  docs/DEPLOY_DEMO.md "Refreshing the snapshot").** That wrapper always
+  passes `--force`, and `--force` runs `_force_clear_target()`'s `DELETE
+  FROM` over 13 target tables. The live Neon demo now holds rows that
+  exist only there, created by real visitors — `resume_deep_dives` (also
+  reachable by `ON DELETE CASCADE` from both `job_postings` and
+  `resume_versions`, so clearing postings destroys them even if the
+  table is not in the delete list) and `feedback` — so the old refresh
+  would silently destroy visitor data and re-assign every company id.
+  `huntloop.demo_data_guard` now runs inside the builder before any
+  delete: read-only `SELECT count(*)` over `resume_deep_dives`,
+  `feedback`, `job_applications` and non-fictional `resume_versions`;
+  any row ⇒ print table names and counts (never row content), exit
+  non-zero, delete nothing. It **fails closed** (a missing table counts
+  as empty; any other check failure is a refusal) and lives on the
+  destructive path, so `deploy_demo_data.py` cannot bypass it by passing
+  `--force`. A target with none of that data behaves exactly as before,
+  so local Docker-mirror rebuilds are unaffected. The one override,
+  `--i-understand-this-deletes-visitor-data`, prints the counts it will
+  destroy and should almost never be used — Neon's free plan keeps only
+  a 6-hour PITR window, so take a Neon branch or `pg_dump` first. The
+  usage/alert ledgers and the derived `resume_skill_matches`/`job_skills`
+  are classified live-or-derived but deliberately **non-blocking** (the
+  force path neither deletes nor cascades into the ledgers, and blocking
+  on them would make the override the normal path). An incremental,
+  never-deleting upsert sync is the planned replacement for the
+  destructive refresh; don't build it unprompted.
 
 ## Key architectural decisions (already made — don't re-litigate)
 

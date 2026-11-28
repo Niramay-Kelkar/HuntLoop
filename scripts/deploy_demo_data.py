@@ -13,6 +13,18 @@ exist and are unchanged by this script:
     idempotent-skip-if-populated default would otherwise mean a second
     run does nothing).
 
+WARNING - --force is destructive, and this script always passes it.
+The builder's force path DELETEs 13 tables of the target and re-assigns
+every company id. Against the live Neon demo that would destroy data
+real visitors created and that exists nowhere else (Deep-Dives,
+feedback). huntloop.demo_data_guard therefore counts those rows,
+read-only, inside the builder before anything is deleted and refuses
+(exit non-zero, nothing deleted) if it finds any. This wrapper cannot
+bypass that guard - it runs inside the builder, on the destructive path
+itself, not here. The only way past it is the explicit
+--i-understand-this-deletes-visitor-data flag, which this script merely
+forwards and which should almost never be used; see docs/DEPLOY_DEMO.md.
+
 Requires SOURCE_DATABASE_URL and TARGET_DATABASE_URL in the environment
 - both read fresh from os.environ, same convention as
 build_demo_dataset.py, never a fallback to DATABASE_URL or any value
@@ -51,6 +63,7 @@ resume's embedding - same app-Docker-image requirement its own
 docstring already documents - this wrapper inherits that requirement
 rather than changing it.)
 """
+import argparse
 import logging
 import os
 import subprocess
@@ -61,6 +74,8 @@ from sqlalchemy.engine import make_url
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO_ROOT, "src"))
+
+from huntloop.demo_data_guard import OVERRIDE_DEST, OVERRIDE_FLAG  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("deploy_demo_data")
@@ -123,10 +138,22 @@ def _run_migrations(target_url: str) -> None:
     logger.info("deploy_demo_data: migrations applied (schema + pgvector extension).")
 
 
-def _run_build_demo_dataset() -> None:
-    logger.info("deploy_demo_data: running scripts/build_demo_dataset.py --force...")
+def _run_build_demo_dataset(override: bool = False) -> None:
+    """Run the builder with --force.
+
+    The builder's own guard (huntloop.demo_data_guard) runs inside that
+    subprocess before anything is deleted, so this wrapper cannot
+    bypass it by passing --force - and deliberately does not try to
+    pre-empt it either. The override is only ever forwarded, never
+    invented here: it has to have been typed on this script's own
+    command line.
+    """
+    command = [sys.executable, os.path.join(REPO_ROOT, "scripts", "build_demo_dataset.py"), "--force"]
+    if override:
+        command.append(OVERRIDE_FLAG)
+    logger.info("deploy_demo_data: running scripts/build_demo_dataset.py %s...", " ".join(command[2:]))
     result = subprocess.run(
-        [sys.executable, os.path.join(REPO_ROOT, "scripts", "build_demo_dataset.py"), "--force"],
+        command,
         cwd=REPO_ROOT,
         env=dict(os.environ),
     )
@@ -148,6 +175,20 @@ def _report(target_url: str) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Load or refresh the public demo snapshot.")
+    parser.add_argument(
+        OVERRIDE_FLAG,
+        dest=OVERRIDE_DEST,
+        action="store_true",
+        help=(
+            "Forwarded to build_demo_dataset.py. Rebuild even though the target holds "
+            "visitor-owned data (Deep-Dives, feedback, real resumes, applications) that the "
+            "rebuild will destroy and that cannot be rebuilt from the source. Almost never "
+            "correct - see docs/DEPLOY_DEMO.md."
+        ),
+    )
+    args = parser.parse_args()
+
     source_url = os.environ.get("SOURCE_DATABASE_URL")
     target_url = os.environ.get("TARGET_DATABASE_URL")
     if not source_url or not target_url:
@@ -157,7 +198,7 @@ def main() -> None:
     _refuse_if_target_is_production(target_url)
 
     _run_migrations(target_url)
-    _run_build_demo_dataset()
+    _run_build_demo_dataset(override=getattr(args, OVERRIDE_DEST, False))
     _report(target_url)
 
     logger.info("deploy_demo_data: done.")

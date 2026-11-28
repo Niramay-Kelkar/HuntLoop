@@ -59,6 +59,13 @@ following these steps — the instructions below are not hypothetical.)
 
 ## 2. Load the demo snapshot
 
+> **This step is destructive on a target that already holds data.** It
+> runs the builder with `--force`, which deletes 13 tables of the
+> target. That is correct for the brand-new, empty Neon project this
+> step is about. It is *not* a safe refresh for a demo that visitors
+> have since used - see "Refreshing the snapshot" below, and the guard
+> that now refuses it.
+
 Run this from your own terminal, against your own real local production
 Postgres as the source and the new Neon project as the target. Set the
 two variables only in your own shell - never put them in a file that
@@ -266,11 +273,90 @@ up for this.
 
 ## Refreshing the snapshot
 
-Rerun step 2's command whenever you want the demo to show fresher data.
-It is safe to rerun - `scripts/deploy_demo_data.py` always rebuilds the
-target's demo-relevant tables from scratch rather than skipping because
-they're already populated. Nothing on Render or Vercel needs to change.
-The running API just starts returning the refreshed rows on its next
+> **Do not rerun step 2 against Neon while visitor data exists there.**
+> This used to say the refresh was safe to rerun. It is not, and it has
+> not been since the public demo started accumulating data of its own.
+
+`scripts/deploy_demo_data.py` always runs the builder with `--force`,
+and `--force` runs `_force_clear_target()`, which issues `DELETE FROM`
+against 13 tables of the target and gives every copied company a brand
+new id. On an empty or development target that is exactly right. On the
+live Neon demo it destroys rows that real visitors created and that
+exist nowhere else - the local database has never seen them, so no
+rebuild can put them back:
+
+- `resume_deep_dives` - Deep-Dives visitors ran. Deleted outright by the
+  force path, and in addition cascade-deleted (`ON DELETE CASCADE` to
+  both `job_postings` and `resume_versions`), so clearing postings would
+  take them even if the table were removed from the delete list.
+- `feedback` - feedback visitors submitted through `POST /feedback`.
+  The force path does not delete these, but their presence means real
+  people are using this target.
+- `job_applications`, and any `resume_versions` row other than the
+  single fictional demo resume the builder writes itself.
+
+### What the guard checks
+
+`huntloop.demo_data_guard` runs inside the builder, before any delete,
+on the destructive path itself. `deploy_demo_data.py` cannot get past it
+by passing `--force`, because the check lives on the other side of that
+flag.
+
+It counts the four tables above with read-only `SELECT count(*)`
+queries - counts only, never row content, and the queries do not even
+select the columns that hold text. If any count is above zero it prints
+the table names and counts, explains that the rebuild would destroy
+them, exits non-zero, and **deletes nothing**. It fails closed: a table
+that does not exist counts as empty (a freshly migrated target is
+fine), but any other failure of the check - a permission error, a
+dropped connection - is a refusal, not a pass. A target with none of
+this data behaves exactly as it did before the guard existed, so local
+rebuilds against the Docker `db` mirror are unaffected.
+
+Two things are deliberately classified as live-but-not-blocking: the
+usage ledgers (`tavily_usage`, `modal_usage`, `resend_usage`,
+`knock_usage`) and `budget_alert_state`. The force path neither deletes
+them nor cascades into them, and they hold no visitor content - so
+refusing on them would mean every refresh needed the override, which
+would make the override the normal path and the guard meaningless. The
+same goes for `resume_skill_matches` and `job_skills`, which are
+cascade-reachable but machine-derived rather than visitor-authored.
+
+### The override
+
+```
+--i-understand-this-deletes-visitor-data
+```
+
+Accepted by both `build_demo_dataset.py` and `deploy_demo_data.py` (the
+latter only forwards it). It prints the counts that are about to be
+destroyed and then proceeds.
+
+**This should almost never be used.** There is no undo: Neon's free
+plan keeps only a 6-hour point-in-time-restore window, so by the time
+anyone notices, the restore window may well be gone. If you genuinely
+need to use it, take a Neon branch or a `pg_dump` of the affected
+tables first - that snapshot, not PITR, is the real rollback point. The
+honest reasons to reach for it are a demo target you know has only test
+data on it, or a decision that the visitor rows are expendable. "I want
+fresher postings" is not one of them.
+
+### So how do you refresh?
+
+Today: by hand, with the override, accepting the loss - or not at all.
+The demo data is a snapshot and is labelled with its date in the UI
+banner (`demo_meta.snapshot_date`, served by `GET /demo-info`), so a
+stale snapshot is honest rather than broken.
+
+**Planned:** an incremental sync that inserts new companies, postings,
+locations and metadata, upserts `company_research`, respects the
+per-company cap, and never issues a `DELETE` at all - so it needs no
+override and cannot destroy visitor data. That is the intended
+long-term answer to this section; the destructive rebuild stays only as
+the way to populate a brand-new, empty target.
+
+Nothing on Render or Vercel needs to change for any refresh. The
+running API just starts returning whatever rows are there on its next
 query.
 
 ## Taking the demo down
