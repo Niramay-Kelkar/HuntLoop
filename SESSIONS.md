@@ -16319,3 +16319,80 @@ companies inserted, `company_research` upserted, per-company cap
 respected, no `DELETE` anywhere) is the real replacement for the
 destructive refresh. Until it exists, the demo snapshot stays as-is and
 is honestly dated in the UI banner.
+
+---
+
+## 2026-11-28 — Dry-run differ for a freshness-first demo refresh
+
+**Did:** Added `scripts/demo_sync_differ.py`, a read-only measurement
+tool that reports what a freshness-first refresh of the demo's
+`job_postings` would do, and `tests/test_demo_sync_differ_read_only.py`,
+a static guard that reads the script as text and fails if any
+data-changing SQL keyword appears anywhere in it (comments and
+docstrings included). The differ has no write path: both connections run
+with `default_transaction_read_only=on`, verified before the first real
+query and rolled back at the end; it refuses to run if source and target
+resolve to the same host/port/database, and prints only
+`host:port/database`. It imports `PER_COMPANY_CAP` and `ATS_PLATFORMS`
+from `scripts/build_demo_dataset.py` and asserts via
+`inspect.getsource()` that the builder's own selection function still
+expresses the eligibility rule the differ reproduces in SQL, so the two
+cannot drift. Ran it once against the real local database and the direct
+Neon connection; no build, deploy or sync script was run.
+
+**Measured** (local 226,673 postings / 216,049 eligible / 738 eligible
+companies; Neon 19,690 postings / 738 companies / 157.5 MB; freshness =
+`COALESCE(date_posted, scraped_at)`, newest first per company):
+
+| W/C | eligible in W | S(W,C) | add | already on Neon | aged out | protected | new companies | companies in S | add-only size | replace size |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 14/40 | 17,045 | 6,307 | 6,307 | 0 | 19,690 | 2 | 0 | 444 | 201.5 MB | 63.6 MB |
+| 30/25 | 39,280 | 7,687 | 7,687 | 0 | 19,690 | 2 | 0 | 488 | 211.2 MB | 73.3 MB |
+| 30/40 | 39,280 | 10,010 | 10,010 | 0 | 19,690 | 2 | 0 | 488 | 227.4 MB | 89.5 MB |
+| 30/60 | 39,280 | 12,283 | 12,283 | 0 | 19,690 | 2 | 0 | 488 | 243.2 MB | 105.3 MB |
+| 45/40 | 59,089 | 12,357 | 12,224 | 133 | 19,557 | 2 | 0 | 505 | 243.0 MB | 106.0 MB |
+| 60/40 | 81,769 | 14,102 | 13,405 | 697 | 18,993 | 2 | 0 | 512 | 251.3 MB | 118.2 MB |
+
+**Found, and it drives the recommendation:**
+
+- **No new companies at any window, and fewer of them.** Neon already
+  holds all 738 locally eligible companies. Only 488 of those have an
+  eligible posting in the last 30 days (505 at 45 days, 512 at 60), so
+  `REPLACE` would cut demo company coverage by a third while the demo's
+  whole selling point is company-count breadth. It would also shrink the
+  location dropdown from 42 canonical groups to 20 (the
+  `_LOCATION_MIN_POSTINGS = 100` floor bites at 10k postings).
+- **`scraped_at` is first-seen, not last-seen, so there is no still-open
+  signal.** `JobDataPipeline.process_item()` sets it once via the column
+  server default; the repost branch backfills `department` /
+  `employment_type` only and never touches it, and `last_checked` is
+  null on all 226,673 rows. Evidence: only 7,264 of 226,673 rows have a
+  `scraped_at` within 7 days — if a scrape refreshed still-listed
+  postings, nearly every row would. Of S(30,40), 3,571 of 10,010 were
+  first seen within 7 days and 6,701 within 14; that is a lower bound on
+  "probably still open", not a measurement of it.
+- **Protected rows are tiny but real:** 2 `resume_deep_dives` rows
+  reference 2 Neon postings, both of which age out of every window
+  tested. `job_applications`, `resume_skill_matches` and `job_skills` are
+  all empty on Neon, so `REPLACE` would cascade into nothing else.
+- **The demo carries the real resume's skill data in a column nothing
+  serves.** All 19,690 Neon postings have non-null
+  `job_postings.matched_skills` / `missing_skills`, copied by the builder
+  and computed against a real resume before results moved to
+  `resume_skill_matches` — 3,452 distinct labels, topped by python
+  (2,422), aws (1,214), sql (1,083), kubernetes (869). No API code reads
+  those columns: `huntloop.api.routers.jobs` sources skills from
+  `huntloop.match_scoring.resume_skill_columns`, i.e.
+  `resume_skill_matches`, which is empty on Neon. So visitors see no
+  skills and every score is `score_basis="partial"`, while the data sits
+  in the database unserved.
+
+**Decided:** nothing was built beyond the differ — the window, cap and
+approach are the user's call. The numbers support add-only at W=30,
+C=40, keeping company coverage at 738 and landing at ~227 MB against the
+1 GB free plan and a 700 MB abort threshold.
+
+**Next:** the user's decision on window/cap/approach, then the
+incremental never-deleting sync this differ was written to size. If the
+unserved `matched_skills` columns are to be cleared or stopped from being
+copied, that is a separate, deliberate change to the builder.

@@ -359,6 +359,62 @@ Nothing on Render or Vercel needs to change for any refresh. The
 running API just starts returning whatever rows are there on its next
 query.
 
+### Measuring a refresh first: `scripts/demo_sync_differ.py`
+
+Before any of that incremental sync is written, you can measure exactly
+what it would do. `scripts/demo_sync_differ.py` is a **dry-run differ**:
+it reads the local database and the Neon demo database and reports the
+row, byte and coverage consequences of a freshness-first refresh. It
+changes nothing.
+
+It has no write path at all. Both connections are opened with
+`default_transaction_read_only=on`, that setting is verified before the
+first real query, every statement is a read, each connection is rolled
+back at the end, and there is no flag that relaxes any of it. It refuses
+to run if the two URLs resolve to the same host, port and database, and
+it never prints a connection URL — only `host:port/database`.
+`tests/test_demo_sync_differ_read_only.py` enforces this statically: it
+reads the script as text and fails if any data-changing SQL keyword
+appears anywhere in it, comments and docstrings included.
+
+Eligibility and the per-company cap are **not restated** in the differ.
+It imports `PER_COMPANY_CAP` and `ATS_PLATFORMS` from
+`scripts/build_demo_dataset.py` and asserts, via
+`inspect.getsource()`, that the builder's own selection function still
+expresses the eligibility rule the differ reproduces in SQL — so the two
+cannot drift apart silently. If the builder's rule changes, the differ
+refuses to run rather than measure the wrong thing.
+
+What it varies: a recency window `W` (14/30/45/60 days) and a
+per-company cap `C` (40, plus 25 and 60 at `W`=30), with freshness
+defined as `COALESCE(date_posted, scraped_at)` and each company's
+postings ordered newest first. Note that this replaces the builder's
+own ordering — the builder prefers a US location and then ascending
+posting id, i.e. **oldest first**, which is why a snapshot taken today
+still shows each company's first-ever scraped postings.
+
+Run it from the repo root against the **direct** (non-pooled) Neon
+connection — the pooled endpoint does not reliably honour a
+session-level read-only setting:
+
+```bash
+.venv/bin/python scripts/demo_sync_differ.py \
+    --env-file .env.deploy \
+    --source-var SOURCE_DATABASE_URL \
+    --target-var TARGET_DATABASE_URL_DIRECT \
+    --json-out /tmp/differ.json
+```
+
+Both URLs are read with `dotenv_values` and passed only into a
+connection — never onto a command line, never into a shell, never
+printed. `--json-out` is optional and writes the raw numbers for later
+comparison; the file holds counts and company names only, no posting or
+resume text.
+
+A full run takes a few minutes, most of it the per-window selection
+queries against the ~226k-row local table and the per-table counts over
+the direct Neon connection.
+
 ## Taking the demo down
 
 - **Render**: suspend or delete the `huntloop-demo-api` service from
