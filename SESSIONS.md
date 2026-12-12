@@ -16396,3 +16396,63 @@ C=40, keeping company coverage at 738 and landing at ~227 MB against the
 incremental never-deleting sync this differ was written to size. If the
 unserved `matched_skills` columns are to be cleared or stopped from being
 copied, that is a separate, deliberate change to the builder.
+
+---
+
+## 2026-12-12 — Insert-only incremental sync for the public demo
+
+**Did:** Added `scripts/sync_demo_incremental.py`, its tests
+(`tests/test_sync_demo_incremental.py`, 45) and an "Incremental refresh
+runbook" in `docs/DEPLOY_DEMO.md`. The tool adds recent postings with
+their locations and metadata to the live demo and never changes or
+removes a row. **It has only been run as a read-only dry run against
+Neon; nothing has been written there yet.**
+
+**Decided:**
+
+- Window 30 days, cap 40 per company, add-only. The selection is imported
+  from `scripts/demo_sync_differ.py`, which is unchanged. The cap applies
+  before rows already on the demo are skipped, so a re-run adds nothing.
+- Dry run by default. Writing needs `--commit` and
+  `--confirm-rollback-point NAME` (a Neon branch made by hand; the tool
+  cannot verify it).
+- Chunks of 1,000 postings, one transaction each including children.
+  Children are added only for postings the statement really inserted.
+  After a dropped connection the retry first checks whether the previous
+  attempt was saved, so the manifest stays right. The `demo_meta` row
+  goes in with the last chunk.
+- `matched_skills` / `missing_skills` are left out of the statement and
+  are SQL NULL on new rows (both columns are nullable with no default).
+- A listener on every target connection rejects any statement that is not
+  a `SELECT` or an allowed insert, on top of the static test. Database
+  errors are reported by type and SQLSTATE only, since the driver's text
+  can quote row content.
+
+**Found:** the local `job_postings.scraped_at` is a timestamp *without*
+time zone holding New York time, while the migrations, and so Neon, have
+it *with* one, and Neon sessions run in GMT. Passing the value straight
+through would have stored every new `scraped_at` about five hours early.
+It is now cast on the source side, with a test that fails without the
+cast. Other local drift (nullable and wider `job_title`, `job_url`,
+`location_name`) affects none of the planned rows.
+
+**Dry run against Neon, 2026-12-12** (all checks passed):
+
+| | dry run | differ, 2026-11-28 |
+|---|---|---|
+| job_postings | 9,860 | 10,010 |
+| job_locations | 17,412 | 17,760 |
+| job_metadata | 9,855 | 10,008 |
+| new companies / sources | 0 / 0 | 0 / 0 |
+| companies affected | 483 | 488 |
+| projected size | 226.4 MB | 227.4 MB |
+
+The small difference is the 30-day window having moved on two weeks:
+38,009 eligible postings at 483 companies now, against 39,280 at 488
+then. Neon itself is unchanged (19,690 postings, 157.5 MB, 2 Deep-Dives,
+12 feedback rows).
+
+**Verified:** 813 passed (768 before, +45), with the provider and
+`TARGET_DATABASE_URL*` variables stripped from the child environment.
+
+**Next:** a supervised `--commit` run, following the runbook.
