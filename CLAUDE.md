@@ -2178,9 +2178,9 @@ conventions" and SESSIONS.md for the real current state).
   usage/alert ledgers and the derived `resume_skill_matches`/`job_skills`
   are classified live-or-derived but deliberately **non-blocking** (the
   force path neither deletes nor cascades into the ledgers, and blocking
-  on them would make the override the normal path). An incremental,
-  never-deleting upsert sync is the planned replacement for the
-  destructive refresh; don't build it unprompted.
+  on them would make the override the normal path). Refresh the live
+  demo with the insert-only `scripts/sync_demo_incremental.py` instead
+  (runbook in docs/DEPLOY_DEMO.md); it needs a Neon branch made first.
 
 ## Key architectural decisions (already made — don't re-litigate)
 

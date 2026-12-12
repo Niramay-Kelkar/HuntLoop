@@ -114,8 +114,8 @@ embedding needs torch/sentence-transformers, which the lean
 `Dockerfile.demo` image deliberately does not include. Build it first if
 you haven't: `docker compose build app`.
 
-To refresh the snapshot later (new scraped data, a different sample),
-just rerun the same command.
+To add newer postings later, do **not** rerun this command - use the
+"Incremental refresh runbook" below.
 
 ## 3. Deploy the Render Blueprint (the API)
 
@@ -276,6 +276,8 @@ up for this.
 > **Do not rerun step 2 against Neon while visitor data exists there.**
 > This used to say the refresh was safe to rerun. It is not, and it has
 > not been since the public demo started accumulating data of its own.
+> To add fresh postings, use `scripts/sync_demo_incremental.py` - see the
+> "Incremental refresh runbook" below. It only ever adds rows.
 
 `scripts/deploy_demo_data.py` always runs the builder with `--force`,
 and `--force` runs `_force_clear_target()`, which issues `DELETE FROM`
@@ -343,26 +345,108 @@ fresher postings" is not one of them.
 
 ### So how do you refresh?
 
-Today: by hand, with the override, accepting the loss - or not at all.
-The demo data is a snapshot and is labelled with its date in the UI
-banner (`demo_meta.snapshot_date`, served by `GET /demo-info`), so a
-stale snapshot is honest rather than broken.
-
-**Planned:** an incremental sync that inserts new companies, postings,
-locations and metadata, upserts `company_research`, respects the
-per-company cap, and never issues a `DELETE` at all - so it needs no
-override and cannot destroy visitor data. That is the intended
-long-term answer to this section; the destructive rebuild stays only as
-the way to populate a brand-new, empty target.
+With the incremental, insert-only sync described in the next section. The
+destructive rebuild stays only as the way to populate a brand-new, empty
+target.
 
 Nothing on Render or Vercel needs to change for any refresh. The
 running API just starts returning whatever rows are there on its next
 query.
 
-### Measuring a refresh first: `scripts/demo_sync_differ.py`
+## Incremental refresh runbook
 
-Before any of that incremental sync is written, you can measure exactly
-what it would do. `scripts/demo_sync_differ.py` is a **dry-run differ**:
+`scripts/sync_demo_incremental.py` adds recent postings (with their
+locations and metadata) to the live demo. It is insert-only: it has no
+statement that changes or removes a row, and a listener on its target
+connections rejects anything but a `SELECT` or an
+`INSERT ... ON CONFLICT DO NOTHING` into `job_postings`,
+`job_locations`, `job_metadata` and `demo_meta`. Run it supervised, from
+the repo root. Both URLs are read from `.env.deploy` by the script;
+never put one on the command line. It uses `TARGET_DATABASE_URL_SYNC` if
+that is set, otherwise `TARGET_DATABASE_URL_DIRECT`.
+
+**1. Create a rollback point.** In the Neon console, open **Branches**
+and create a branch from the production branch, including its data. Note
+its name. The script cannot check that it exists, so this step is on
+you.
+
+**2. Dry run, and read it.**
+
+```bash
+.venv/bin/python scripts/sync_demo_incremental.py
+```
+
+Every check should say `PASS`. Look at the rows to add, the projected
+size and the top companies, and write down the `visitor tables` line.
+Defaults: `--window-days 30 --cap 40 --max-new 15000 --max-size-mb 700`.
+The cap applies to the postings selected per company, not to a company's
+total on the demo. If it says a new company or source is needed, stop:
+the eligibility rule has moved and needs looking at first.
+
+**3. Commit.** Use the same options as the dry run.
+
+```bash
+.venv/bin/python scripts/sync_demo_incremental.py \
+    --commit --confirm-rollback-point <neon-branch-name>
+```
+
+Each chunk of 1,000 postings is one transaction with its children, and
+dropped connections are retried. If the run stops part-way, run the same
+command again: it carries on with what is missing. A further run after a
+complete one adds nothing, unless a scrape has brought in new postings
+in between.
+
+**4. Verify.** In the Neon SQL editor, on the production branch (all
+read-only):
+
+```sql
+SELECT (SELECT count(*) FROM job_postings)      AS postings,
+       (SELECT count(*) FROM job_locations)     AS locations,
+       (SELECT count(*) FROM job_metadata)      AS metadata,
+       (SELECT count(*) FROM demo_meta)         AS demo_meta,
+       (SELECT count(*) FROM resume_deep_dives) AS deep_dives,  -- 2 on 2026-12-12
+       (SELECT count(*) FROM feedback)          AS feedback;    -- 12 on 2026-12-12
+SELECT max(date_posted), max(scraped_at) FROM job_postings;
+SELECT pg_size_pretty(pg_database_size(current_database()));
+SELECT snapshot_date, built_at FROM demo_meta ORDER BY id DESC LIMIT 1;
+```
+
+Before the first run the demo held 19,690 postings, 36,775 locations,
+19,689 metadata rows and 1 `demo_meta` row. Each should have grown by
+exactly what the run printed. The Deep-Dive and feedback counts must not
+have dropped (they can rise if a visitor is active). Then check that the
+demo answers:
+
+```bash
+curl -s https://<your-service>.onrender.com/demo-info
+curl -s "https://<your-service>.onrender.com/jobs?limit=1"
+```
+
+`/demo-info` should show the date of the run. Delete the Neon branch
+once you no longer need it.
+
+**Rolling back.** In the Neon console, restore the production branch
+from the branch made in step 1. That returns the *whole* database to
+that moment, so anything a visitor did after it is lost too; compare the
+Deep-Dive and feedback counts first.
+
+Each committed run also leaves a manifest at
+`~/huntloop-backups/demo-sync-<UTC timestamp>.json` with the counts per
+table and the `job_url` of every posting added, and nothing else. It is
+the audit record, and the list to work from if you would rather take out
+only those postings by hand than restore the branch. Be careful with
+that route: removing a posting also removes any Deep-Dive run on it. The
+script itself has no rollback code.
+
+**What new rows look like.** `date_posted` and `scraped_at` are the real
+local values. `matched_skills` and `missing_skills` are left `NULL`,
+because locally they were computed against a real resume. No endpoint
+reads those two columns.
+
+### Measuring other settings: `scripts/demo_sync_differ.py`
+
+To compare different windows and caps before choosing one, use the
+differ; the sync imports its selection from there. `scripts/demo_sync_differ.py` is a **dry-run differ**:
 it reads the local database and the Neon demo database and reports the
 row, byte and coverage consequences of a freshness-first refresh. It
 changes nothing.
